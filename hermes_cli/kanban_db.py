@@ -1222,6 +1222,36 @@ def create_task(
     parents = tuple(p for p in parents if p)
     skills_list = _normalize_task_skills(skills)
 
+    # Re-decomposition guard (2026-12-18, #3360): a dispatcher worker whose own
+    # card already fanned out children must not re-create them when a promoted
+    # root run re-executes the decomposer instructions embedded in its card
+    # body. Refuse (rather than silently return the existing id) so the worker
+    # LLM sees the existing child and links/reuses it instead of spawning an
+    # unparented duplicate the dispatcher then claims as fresh work.
+    if creator_task_id:
+        ev = conn.execute(
+            "SELECT payload FROM task_events"
+            " WHERE task_id = ? AND kind = 'decomposed'"
+            " ORDER BY id DESC LIMIT 1",
+            (creator_task_id,),
+        ).fetchone()
+        if ev is not None and ev["payload"]:
+            try:
+                prior_ids = list((json.loads(ev["payload"]) or {}).get("child_ids") or [])
+            except (ValueError, TypeError):
+                prior_ids = []
+            for prior_id in prior_ids:
+                prior = conn.execute(
+                    "SELECT id, title FROM tasks WHERE id = ?", (prior_id,),
+                ).fetchone()
+                prior_title = (prior["title"] or "").strip().casefold()
+                if prior_title and prior_title == title.strip().casefold():
+                    raise ValueError(
+                        f"creator task {creator_task_id} already decomposed a child with this"
+                        f" title ({prior_id}); re-creating delivered children is forbidden —"
+                        " link to or reuse the existing card instead"
+                    )
+
     # Idempotency check BEFORE the write txn (no lock held); a concurrent-create
     # race may insert twice, the next lookup stabilises on the newest.
     if idempotency_key:
