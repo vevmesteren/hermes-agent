@@ -294,10 +294,27 @@ def _apply_fanout(task_id: str, parsed: dict, routing: _Routing, author: str) ->
         logger.exception("decompose: DB error on task %s", task_id)
         return DecomposeOutcome(task_id, False, f"DB error: {type(exc).__name__}")
     if child_ids is None:
+        # Lost a race with a concurrent/winner decompose (e.g. a replayed
+        # backgrounded tool call): idempotent success with the winner's ids.
+        existing = _decomposed_child_ids(task_id)
+        if existing is not None:
+            return DecomposeOutcome(
+                task_id, True,
+                f"already decomposed into {len(existing)} children (idempotent no-op)",
+                fanout=True, child_ids=existing,
+            )
         return DecomposeOutcome(task_id, False, "task already decomposed or moved out of triage")
     return DecomposeOutcome(
         task_id, True, f"decomposed into {len(child_ids)} children", fanout=True, child_ids=child_ids,
     )
+
+
+def _decomposed_child_ids(task_id: str) -> Optional[list[str]]:
+    """Child ids from the root's committed 'decomposed' event, or None."""
+    from hermes_cli.kanban_db_graph import decomposed_child_ids
+
+    with kbc.connect_closing() as conn:
+        return decomposed_child_ids(conn, task_id)
 
 
 def decompose_task(
@@ -308,9 +325,21 @@ def decompose_task(
 ) -> DecomposeOutcome:
     """Decompose a triage task into a graph of child tasks. Expected failures
     (not in triage, no aux client, API error, malformed/empty reply) surface
-    as ``ok=False``."""
+    as ``ok=False``. A duplicate run against an already-decomposed root
+    returns ``ok=True`` idempotently with the winner's child ids."""
     task, reason = _load_triage_task(task_id)
     if task is None:
+        # Replay/duplicate of a decompose that already committed (the root
+        # left triage in the winner's txn): report the winner's children
+        # instead of a confusing "not in triage" error — and skip the paid
+        # aux LLM call entirely.
+        existing = _decomposed_child_ids(task_id)
+        if existing is not None:
+            return DecomposeOutcome(
+                task_id, True,
+                f"already decomposed into {len(existing)} children (idempotent no-op)",
+                fanout=True, child_ids=existing,
+            )
         return DecomposeOutcome(task_id, False, reason)
 
     routing = _load_routing(root_assignee=task.assignee)
