@@ -250,3 +250,56 @@ def test_decompose_returns_false_when_task_not_triage(kanban_home):
     assert outcome.ok is False
 
 
+
+
+def test_decompose_duplicate_run_is_idempotent_success(kanban_home):
+    """A replayed/racing duplicate `kanban decompose` on an already-decomposed
+    root (defect t_b7443419 secondary finding, 2026-12-20: a backgrounded tool
+    call was double-dispatched; the loser exited 1 'task is not in triage'
+    which read like the whole operation failed) must exit as success with the
+    winner's child ids, without a second aux LLM call."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="ship a feature", triage=True)
+
+    llm_payload = jsonlib.dumps({
+        "fanout": True,
+        "rationale": "test split",
+        "tasks": [{"title": "only child", "body": "do it", "assignee": "researcher", "parents": []}],
+    })
+    patches = _patch_list_profiles(["orchestrator", "researcher"])
+    for p in patches:
+        p.start()
+    try:
+        with _patch_aux_client(llm_payload):
+            first = decomp.decompose_task(tid, author="me")
+        assert first.ok, first.reason
+        assert first.child_ids
+
+        # the duplicate: no aux client patch -> any LLM call would raise and
+        # fail the test, proving the short-circuit skips paid work
+        second = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert second.ok is True
+    assert second.fanout is True
+    assert second.child_ids == first.child_ids
+    assert "already decomposed" in second.reason
+
+
+def test_decomposed_child_ids_reads_latest_event(kanban_home):
+    """The DB-layer helper behind the idempotent outcome: the 'decomposed'
+    event carries the committed child list (fan-out + event land atomically)."""
+    from hermes_cli.kanban_db_graph import decompose_triage_task, decomposed_child_ids
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="root", triage=True)
+        assert decomposed_child_ids(conn, tid) is None
+        child_ids = decompose_triage_task(
+            conn, tid, root_assignee="orch",
+            children=[{"title": "a", "assignee": "r"}, {"title": "b", "assignee": "r"}],
+            author="alice",
+        )
+        assert child_ids is not None
+        assert decomposed_child_ids(conn, tid) == child_ids

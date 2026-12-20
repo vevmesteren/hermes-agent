@@ -1,9 +1,37 @@
 """Task graph initialization and atomic decomposition persistence."""
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from typing import Any, Optional
+
+
+def decomposed_child_ids(conn: sqlite3.Connection, task_id: str) -> Optional[list[str]]:
+    """Child ids recorded on the root's latest ``decomposed`` event, or None.
+
+    The decompose fan-out commits its children list into that event atomically
+    with the graph, so it is the durable "already decomposed" record — used by
+    the CLI to turn a losing duplicate run (e.g. a replayed backgrounded tool
+    call racing the winner) into an idempotent success instead of a scary
+    "task is not in triage" error.
+    """
+    row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'decomposed' "
+        "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        payload = json.loads(row["payload"]) if row["payload"] else None
+    except (TypeError, ValueError):
+        return None
+    child_ids = payload.get("child_ids") if isinstance(payload, dict) else None
+    if isinstance(child_ids, list) and all(isinstance(cid, str) for cid in child_ids):
+        return list(child_ids)
+    return None
+
 
 def inherit_creator_origin(
     conn: sqlite3.Connection, task_id: str, creator_task_id: Optional[str], *,
