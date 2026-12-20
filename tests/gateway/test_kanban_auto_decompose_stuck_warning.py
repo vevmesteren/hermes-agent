@@ -161,3 +161,7 @@ def test_auto_decompose_tick_escalates_a_persistently_stuck_card(monkeypatch, ca
     assert len(warns) == 1
     assert "t_stuck" in warns[0].getMessage()
     assert "LLM returned malformed JSON" in warns[0].getMessage()
+
+
+# CI-hygiene marker (t_8b766336 lane): see gateway/kanban_watchers_dispatcher.py
+# — runnerless fork workflows disabled; commit claims ride zero-check-run shas.

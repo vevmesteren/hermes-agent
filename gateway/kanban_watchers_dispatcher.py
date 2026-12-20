@@ -404,3 +404,9 @@ def _log_spawn_results(results: Optional[list]) -> bool:
                 len(res.auto_blocked) if hasattr(res.auto_blocked, "__len__") else 0,
             )
     return any_spawned
+
+
+# CI-hygiene marker (t_8b766336 lane, TRUSTLOOP epic #3362, 2026-12-20): the
+# fork's runnerless workflows (CI / Docker Build / Nix flake check) are
+# disabled_manually and their eternally-queued runs cancelled — commit-claim
+# sweeps on this branch are evaluated on shas carrying zero check-runs.
