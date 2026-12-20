@@ -28,6 +28,19 @@ def _kbd():
 
 _CORRUPT_DB_MARKERS = ("file is not a database", "database disk image is malformed")
 
+# Skip reasons that mean the tick was a healthy no-op, not a fault: a racing
+# promotion moved the card out of triage, or the aux client is deliberately
+# unconfigured. These stay DEBUG-only — escalating them would cry wolf on a
+# healthy board once per tick. Any other reason (LLM error, malformed reply,
+# DB rejection) counts toward the stuck streak instead.
+_DECOMPOSE_HEALTHY_SKIP_REASONS = (
+    "unknown task id",
+    "task is not in triage",
+    "auxiliary client unavailable",
+    "task moved out of triage before promotion",
+    "task already decomposed or moved out of triage",
+)
+
 
 @dataclass
 class _DispatcherSettings:
@@ -128,10 +141,24 @@ class _KanbanDispatcher:
 
     CORRUPT_BOARD_RETRY_AFTER_SECONDS = 300
 
+    # A triage card whose decompose attempts keep failing escalates its skip
+    # reason from DEBUG to WARNING (the gateway journal only surfaces
+    # >=WARNING) after this many consecutive failed attempts. At the default
+    # 60s dispatch interval the escalation lands ~5 minutes after the fault
+    # starts.
+    DECOMPOSE_STUCK_AFTER = 5
+    # While a card stays stuck, re-warn at most this often: visible enough to
+    # be seen, quiet enough not to be one WARNING per tick.
+    DECOMPOSE_STUCK_REWARN_SECONDS = 1800.0
+
     def __init__(self, kb: Any, settings: _DispatcherSettings) -> None:
         self.kb = kb
         self.settings = settings
         self.disabled_corrupt_boards: dict[str, tuple[tuple[str, int | None, int | None], float]] = {}
+        # (slug, task_id) -> (consecutive failed attempts, monotonic time of
+        # the last escalated WARNING). Success and healthy no-op skips drop
+        # the key, so the dict only holds genuinely stuck cards.
+        self._decompose_skip_streaks: dict[tuple[str, str], tuple[int, float | None]] = {}
 
     def _board_slugs(self) -> list:
         return _board_slugs(self.kb)
@@ -278,23 +305,63 @@ class _KanbanDispatcher:
                         successes += self._decompose_one(_decomp, slug, tid)
         return successes
 
-    @staticmethod
-    def _decompose_one(_decomp: Any, slug: str, tid: str) -> int:
-        """Decompose one triage task; returns 1 on success, 0 otherwise."""
+    def _decompose_one(self, _decomp: Any, slug: str, tid: str) -> int:
+        """Decompose one triage task; returns 1 on success, 0 otherwise.
+
+        The per-tick skip stays DEBUG so a healthy board stays quiet, but a
+        fault-shaped reason (LLM error, malformed reply, DB rejection) is not
+        silent forever: :meth:`_note_decompose_stuck` escalates it to WARNING
+        once the same card racks up ``DECOMPOSE_STUCK_AFTER`` consecutive
+        failures, re-warned at most every ``DECOMPOSE_STUCK_REWARN_SECONDS``
+        while it stays stuck. The gateway journal surfaces >=WARNING only, so
+        without the escalation a dead aux LLM lane looks like a parked board
+        (2026-12-19: an hour of invisible "LLM returned malformed JSON").
+        """
         try:
             outcome = _decomp.decompose_task(tid, author="auto-decomposer")
         except Exception:
             logger.exception("kanban auto-decompose: decompose_task crashed on %s", tid)
             return 0
         if not outcome.ok:
+            reason = str(getattr(outcome, "reason", "") or "")
             # Common no-op reasons (no aux client) must not spam logs every tick.
-            logger.debug("kanban auto-decompose [%s]: %s skipped: %s", slug, tid, outcome.reason)
+            logger.debug("kanban auto-decompose [%s]: %s skipped: %s", slug, tid, reason)
+            if reason.startswith(_DECOMPOSE_HEALTHY_SKIP_REASONS):
+                # Gone from triage or aux deliberately unconfigured: not a
+                # fault, and nothing worth a streak.
+                self._decompose_skip_streaks.pop((slug, tid), None)
+                return 0
+            self._note_decompose_stuck(slug, tid, reason)
             return 0
+        self._decompose_skip_streaks.pop((slug, tid), None)
         if outcome.fanout and outcome.child_ids:
             logger.info("kanban auto-decompose [%s]: %s → %d children", slug, tid, len(outcome.child_ids))
         else:
             logger.info("kanban auto-decompose [%s]: %s → single task (no fanout)", slug, tid)
         return 1
+
+    def _note_decompose_stuck(self, slug: str, tid: str, reason: str) -> None:
+        """Count one failed attempt for ``(slug, tid)``; escalate past the streak.
+
+        After ``DECOMPOSE_STUCK_AFTER`` consecutive failures the reason is
+        logged at WARNING (naming board, task and reason), then at most once
+        per ``DECOMPOSE_STUCK_REWARN_SECONDS`` for as long as the card stays
+        stuck — the journal-visible heartbeat of a dead decompose lane.
+        """
+        key = (slug, tid)
+        count, last_warn_at = self._decompose_skip_streaks.get(key, (0, None))
+        count += 1
+        now = time.monotonic()
+        if count >= self.DECOMPOSE_STUCK_AFTER and (
+            last_warn_at is None or now - last_warn_at >= self.DECOMPOSE_STUCK_REWARN_SECONDS
+        ):
+            logger.warning(
+                "kanban auto-decompose [%s]: %s stuck — %d consecutive failed attempts, "
+                "last reason: %s",
+                slug, tid, count, reason,
+            )
+            last_warn_at = now
+        self._decompose_skip_streaks[key] = (count, last_warn_at)
 
 
 @contextlib.contextmanager
@@ -337,3 +404,9 @@ def _log_spawn_results(results: Optional[list]) -> bool:
                 len(res.auto_blocked) if hasattr(res.auto_blocked, "__len__") else 0,
             )
     return any_spawned
+
+
+# CI-hygiene marker (t_8b766336 lane, TRUSTLOOP epic #3362, 2026-12-20): the
+# fork's runnerless workflows (CI / Docker Build / Nix flake check) are
+# disabled_manually and their eternally-queued runs cancelled — commit-claim
+# sweeps on this branch are evaluated on shas carrying zero check-runs.
