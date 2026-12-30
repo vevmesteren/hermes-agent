@@ -100,6 +100,10 @@ class DispatchResult:
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
     a failure — a long quota window must never trip the circuit breaker."""
+    failed: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, error)`` per-card exceptions swallowed so the tick survives
+    (#3490 C3): one poisoned card must not freeze dispatching for the whole
+    board. The card keeps its state; the error is logged and surfaced here."""
     skipped_locked: bool = False
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
@@ -663,7 +667,8 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
             if owner_reclaim_blocked_after_kill(conn, tid, signalled=True):
                 continue
             retry_status = _kb._retry_status_for_run(conn, tid)
-            cur = conn.execute(
+            cur_rowcount = _kb.execute_recovery_update(
+                conn, tid,
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                 "last_heartbeat_at = NULL "
@@ -671,7 +676,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                 "  AND worker_pid = ? AND claim_lock IS ?",
                 (retry_status, tid, pid, row["claim_lock"]),
             )
-            if cur.rowcount == 1:
+            if cur_rowcount == 1:
                 payload = {
                     "pid": pid,
                     "elapsed_seconds": int(elapsed),
@@ -688,7 +693,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         # Outside the write_txn above because ``_record_task_failure`` opens its
         # own. If the breaker trips this flips the task to ``blocked`` and emits
         # ``gave_up`` on top of the ``timed_out`` already emitted.
-        if cur.rowcount == 1:
+        if cur_rowcount == 1:
             _record_task_failure(
                 conn, tid,
                 error=error,
@@ -841,15 +846,16 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
         with _kb.write_txn(conn):
             if owner_reclaim_blocked(conn, tid):
                 continue
-            cur = conn.execute(
-                "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+            cur_rowcount = _kb.execute_recovery_update(
+                conn, tid,
+                "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                 "last_heartbeat_at = NULL "
                 "WHERE id = ? AND status = 'running' "
                 "  AND claim_lock IS ? AND claim_expires IS ?",
-                (tid, row["claim_lock"], row["claim_expires"]),
+                ("ready", tid, row["claim_lock"], row["claim_expires"]),
             )
-            if cur.rowcount != 1:
+            if cur_rowcount != 1:
                 continue
             payload = {
                 "reason": "orphaned_running",
@@ -1120,6 +1126,66 @@ class _CrashSweep:
     # Worker-exit observer payloads, fired only after every reclaim/accounting
     # txn has committed.
     exited_hook_payloads: list[dict] = field(default_factory=list)
+    # ``(task_id, error)``: reclaim attempts that raised inside the sweep txn
+    # and were skipped so the other reclaims survive (#3490 C3).
+    failed_reclaims: list[tuple[str, str]] = field(default_factory=list)
+
+
+def _reclaim_one_dead_worker(
+    conn: sqlite3.Connection, sweep: _CrashSweep, row: sqlite3.Row, pid: int,
+    *, board: Optional[str] = None,
+) -> None:
+    """Reclaim ONE dead worker inside the caller's sweep txn (#3490 C3:
+    extracted so a raising card cannot abort its siblings' reclaims)."""
+    from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code
+    # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
+    exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
+    dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board, conn=conn)
+    apply_attempt_note(conn, row["id"], pid, dead)
+    retry_status = _kb._retry_status_for_run(conn, row["id"])
+    dead.event_payload["retry_status"] = retry_status
+    cur_rowcount = _kb.execute_recovery_update(
+        conn, row["id"],
+        "UPDATE tasks SET status = ?, claim_lock = NULL, "
+        "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+        "WHERE id = ? AND status = 'running' "
+        "  AND worker_pid = ? AND claim_lock IS ?",
+        (retry_status, row["id"], pid, row["claim_lock"]),
+    )
+    if cur_rowcount != 1:
+        return
+    run_id = _kb._end_run(
+        conn, row["id"],
+        outcome=dead.run_outcome, status=dead.run_outcome,
+        error=dead.error_text,
+        metadata=dict(dead.event_payload),
+    )
+    _kb._append_event(conn, row["id"], dead.event_kind, dead.event_payload, run_id=run_id)
+    sweep.exited_hook_payloads.append({
+        "task_id": row["id"],
+        "assignee": row["assignee"],
+        "run_id": run_id,
+        "worker_pid": pid,
+        "exit_kind": dead.kind,
+        "exit_code": dead.code,
+        "outcome": dead.run_outcome,
+        "retry_status": retry_status,
+    })
+    if dead.rate_limited or dead.protocol_violation:
+        # Stamp last_failure_error WITHOUT touching ``consecutive_failures``
+        # for the board UI and the retry worker (``check_respawn_guard``
+        # judges a rate-limited run by its outcome, not this text); a
+        # below-budget protocol violation never reaches
+        # ``_record_task_failure``, which stamps this column otherwise.
+        conn.execute(
+            "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
+            (dead.error_text[:500], row["id"]),
+        )
+    if dead.rate_limited:
+        sweep.rate_limited.append(row["id"])
+    else:
+        sweep.crashed.append(row["id"])
+        sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
 
 
 def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> _CrashSweep:
@@ -1132,7 +1198,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = _kb._host_prefix()
-        from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked
+        from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked
         for row in rows:
             lock = row["claim_lock"] or ""
             if not lock.startswith(host_prefix):
@@ -1150,53 +1216,17 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 continue
 
             pid = int(row["worker_pid"])
-            # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
-            exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
-            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board, conn=conn)
-            apply_attempt_note(conn, row["id"], pid, dead)
-            retry_status = _kb._retry_status_for_run(conn, row["id"])
-            dead.event_payload["retry_status"] = retry_status
-            cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
-                "WHERE id = ? AND status = 'running' "
-                "  AND worker_pid = ? AND claim_lock IS ?",
-                (retry_status, row["id"], pid, row["claim_lock"]),
-            )
-            if cur.rowcount != 1:
-                continue
-            run_id = _kb._end_run(
-                conn, row["id"],
-                outcome=dead.run_outcome, status=dead.run_outcome,
-                error=dead.error_text,
-                metadata=dict(dead.event_payload),
-            )
-            _kb._append_event(conn, row["id"], dead.event_kind, dead.event_payload, run_id=run_id)
-            sweep.exited_hook_payloads.append({
-                "task_id": row["id"],
-                "assignee": row["assignee"],
-                "run_id": run_id,
-                "worker_pid": pid,
-                "exit_kind": dead.kind,
-                "exit_code": dead.code,
-                "outcome": dead.run_outcome,
-                "retry_status": retry_status,
-            })
-            if dead.rate_limited or dead.protocol_violation:
-                # Stamp last_failure_error WITHOUT touching ``consecutive_failures``
-                # for the board UI and the retry worker (``check_respawn_guard``
-                # judges a rate-limited run by its outcome, not this text); a
-                # below-budget protocol violation never reaches
-                # ``_record_task_failure``, which stamps this column otherwise.
-                conn.execute(
-                    "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
-                    (dead.error_text[:500], row["id"]),
+            # #3490 (C3): per-card isolation inside the sweep txn — one
+            # uncooperative card (trigger, corrupt row) must not abort the
+            # reclaims of every other card in this tick.
+            try:
+                _reclaim_one_dead_worker(conn, sweep, row, pid, board=board)
+            except Exception as exc:
+                _kb._log.error(
+                    "kanban dispatcher: reclaim of task %s raised; skipping "
+                    "this card, sweep continues: %s", row["id"], exc,
                 )
-            if dead.rate_limited:
-                sweep.rate_limited.append(row["id"])
-            else:
-                sweep.crashed.append(row["id"])
-                sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
+                sweep.failed_reclaims.append((row["id"], str(exc)))
     return sweep
 
 
@@ -1387,7 +1417,11 @@ def _record_task_failure(
         if infrastructure or not (force_trip or failures >= effective_limit):
             if release_claim:
                 # Spawn path: restore the claimed source phase + clear claim.
-                conn.execute(
+                # #3490: a board stage-order trigger may refuse running→ready;
+                # fall back to 'blocked' so the card is never orphaned and the
+                # failure is still recorded.
+                _kb.execute_recovery_update(
+                    conn, task_id,
                     "UPDATE tasks SET status = ?, claim_lock = NULL, "
                     "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                     "consecutive_failures = ?, last_failure_error = ? "
@@ -1881,6 +1915,28 @@ def _dispatch_lane_task(
     skip is recorded on ``result``.
     """
     task_id = row["id"]
+    # C1 fail-fast (#3490): an invalid ``workspace_kind`` (e.g. 'default' from a
+    # raw-INSERT intake batch) makes ``resolve_workspace`` raise AFTER the claim,
+    # and the resulting recovery write is exactly the path stage-order triggers
+    # refuse. Cards written without the ``create_task`` validation are blocked
+    # BEFORE the claim — spawn is never attempted, the reason is stamped, and
+    # the rest of the board keeps dispatching.
+    kind = row["workspace_kind"] or "scratch"
+    if kind not in _kb.VALID_WORKSPACE_KINDS:
+        if dry_run:
+            result.skipped_nonspawnable.append(task_id)
+            return False
+        error = f"workspace: unknown workspace_kind: {kind}"
+        with _kb.write_txn(conn):
+            _kb.execute_recovery_update(
+                conn, task_id,
+                "UPDATE tasks SET status = ?, last_failure_error = ? "
+                "WHERE id = ? AND status IN ('ready', 'review')",
+                ("blocked", error, task_id),
+            )
+            _kb._append_event(conn, task_id, "invalid_workspace_kind", {"workspace_kind": kind})
+        result.auto_blocked.append(task_id)
+        return False
     # Non-profile assignees (control-plane lanes that pull via ``claim_task``)
     # would fail ``hermes -p <assignee>`` at startup and loop ready→crash→ready
     # forever. Bucketed apart from skipped_unassigned: the operator cannot fix
@@ -2083,7 +2139,7 @@ def _tick_spawn_budget(
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     """Unclaimed rows of one lane in dispatch order."""
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, workspace_kind FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
@@ -2217,8 +2273,13 @@ def _dispatch_once_locked(
             row_assignee = _kbda.fill_default_assignee(conn, row["id"], default_assignee, result, dry_run=dry_run)
             if not row_assignee:
                 continue
-        if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
-            spawned += 1
+        # #3490 (C3): one bad card must not kill the tick for the whole board.
+        try:
+            if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
+                spawned += 1
+        except Exception as exc:
+            _kb._log.error("kanban dispatcher: task %s raised during ready dispatch: %s", row["id"], exc)
+            result.failed.append((row["id"], str(exc)))
 
     # A review agent (sdlc-review) approves (→ done) or requests changes
     # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop
@@ -2231,8 +2292,13 @@ def _dispatch_once_locked(
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
             continue
-        if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
-            spawned += 1
+        # #3490 (C3): review-lane twin of the ready-loop isolation.
+        try:
+            if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
+                spawned += 1
+        except Exception as exc:
+            _kb._log.error("kanban dispatcher: task %s raised during review dispatch: %s", row["id"], exc)
+            result.failed.append((row["id"], str(exc)))
     return result
 
 
