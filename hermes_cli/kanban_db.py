@@ -2258,6 +2258,60 @@ def _extend_run_claim(conn: sqlite3.Connection, task_id: str, expires: int) -> O
     return run_id
 
 
+RECOVERY_FALLBACK_STATUS = "blocked"
+
+
+def execute_recovery_update(
+    conn: sqlite3.Connection, task_id: str, sql: str, params: tuple,
+    *, fallback_status: str = RECOVERY_FALLBACK_STATUS,
+) -> int:
+    """Run a dispatcher recovery UPDATE whose FIRST bound parameter is the
+    target status (#3490).
+
+    Per-board stage-order triggers (e.g. ``trg_vevcast_content_stage_order``)
+    admit only a subset of status transitions and RAISE(ABORT) on the rest.
+    Dispatcher recovery transitions — a claimed ``running`` card going back to
+    ``ready``/``review``/``todo`` after a spawn failure, crash reclaim, stale
+    claim or max-runtime kill — are not all in those state machines, so the
+    trigger used to abort the recovery write itself: the card stayed orphaned
+    (``running``, dead claim, no failure recorded, breaker blind) and the
+    exception killed the whole dispatcher tick — every later tick on the board
+    re-hit the same orphan, freezing all dispatch (issues #3490 incidents of
+    2026-12-18 and 2026-12-27).
+
+    When the trigger refuses the intended transition, retry with
+    ``fallback_status`` ('blocked'): recovery-admitted by the known triggers
+    and the semantically honest state — the dispatcher cannot return this card
+    to a runnable queue, so it holds it for an operator with the reason in
+    ``last_failure_error``. Returns the affected rowcount, or ``-1`` when even
+    the fallback is refused (the tick survives; the card surfaces through the
+    logged error instead of poisoning every later tick).
+    """
+    try:
+        return conn.execute(sql, params).rowcount
+    except sqlite3.IntegrityError as exc:
+        _log.warning(
+            "kanban: recovery update for task %s refused by a board trigger "
+            "(%s); retrying with status=%r", task_id, exc, fallback_status,
+        )
+        try:
+            cur = conn.execute(sql, (fallback_status, *params[1:]))
+            if cur.rowcount == 1:
+                with contextlib.suppress(Exception):
+                    _append_event(conn, task_id, "recovery_trigger_fallback", {
+                        "fallback_status": fallback_status,
+                        "original_status": params[0],
+                        "refused": str(exc)[:200],
+                    })
+            return cur.rowcount
+        except sqlite3.IntegrityError as exc2:
+            _log.error(
+                "kanban: recovery update for task %s refused even with "
+                "status=%r (%s); leaving the row untouched", task_id, fallback_status, exc2,
+            )
+            return -1
+
+
 def release_stale_claims(
     conn: sqlite3.Connection, *, signal_fn=None, failure_limit: Optional[int] = None,
 ) -> int:
@@ -2328,7 +2382,8 @@ def release_stale_claims(
             if owner_reclaim_blocked_after_kill(conn, row["id"], signalled=bool(termination.get("termination_attempted"))):
                 continue
             retry_status, error = _retry_status_for_run(conn, row["id"]), reclaim_error(conn, row["id"], row["claim_lock"])
-            cur = conn.execute(
+            cur_rowcount = execute_recovery_update(
+                conn, row["id"],
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
                 "WHERE id = ? AND status = 'running' AND claim_lock IS ? "
@@ -2337,7 +2392,7 @@ def release_stale_claims(
                 "AND worker_pid IS ?",
                 (retry_status, row["id"], row["claim_lock"], now, row["worker_pid"]),
             )
-            if cur.rowcount != 1:
+            if cur_rowcount != 1:
                 continue
             run_id = _record_reclaim(
                 conn, row["id"], termination,
