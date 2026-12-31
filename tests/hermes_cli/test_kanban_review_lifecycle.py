@@ -838,15 +838,15 @@ def test_synthesized_run_for_unassigned_card_keeps_null_profile(kanban_home: Pat
         assert (run["outcome"], run["profile"]) == ("blocked", None)
 
 
-def test_review_dispatch_skips_reviewer_skill_missing_from_profile(
+def test_review_dispatch_does_not_arm_review_retry_without_sdlc_review(
     kanban_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Dispatcher preflight: a review-lane spawn on a profile without sdlc-review must not
-    force-load it — the reviewer spawns without the skill and a warning lands in the task's
-    worker log, instead of arming a review retry that dies at spawn every time."""
+    """Dispatcher preflight (AC-3): a review-lane claim on a profile without sdlc-review is
+    never armed — the card is auto-blocked for an operator with a clear error, no reviewer
+    spawns, and the card cannot re-enter the review lane (the death loop was: reviewer
+    spawns, dies at preload, crash-accounter re-arms review, repeat)."""
     import hermes_cli.config as cfgmod
     import hermes_cli.profiles as profmod
-    from hermes_cli.kanban_worker_log import worker_log_size
 
     monkeypatch.setattr(profmod, "profile_exists", lambda _name: True)
     monkeypatch.setattr(
@@ -872,11 +872,65 @@ def test_review_dispatch_skips_reviewer_skill_missing_from_profile(
         monkeypatch.setattr(kbd, "check_respawn_guard", lambda _conn, _task_id, **_kw: None)
         result = kbd.dispatch_once(conn, spawn_fn=spawn)
 
-    assert task_id in [task[0] for task in result.spawned]
-    assert captured == [["domain-specific-review"]]  # no sdlc-review: profile lacks it
+    assert captured == []  # no reviewer spawned: the retry was not armed
+    assert task_id not in [task[0] for task in result.spawned]
+    assert task_id in result.auto_blocked
+    with kbc.connect() as conn:
+        row = conn.execute(
+            "SELECT status, last_failure_error FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        assert row["status"] == "blocked"
+        assert "lacks sdlc-review skill" in (row["last_failure_error"] or "")
     log_path = kb.worker_log_path(task_id)
     log_text = log_path.read_text() if log_path.exists() else ""
-    assert "has no sdlc-review skill" in log_text and "spawning reviewer without it" in log_text
+    assert "has no sdlc-review skill" in log_text and "review retry not armed" in log_text
+
+
+def test_review_dispatch_with_nested_skill_still_arms_and_force_loads(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Production layout fail-closed check: lane skills live at
+    ``skills/<category>/<name>/SKILL.md`` (e.g. ``skills/devops/sdlc-review``), not flat —
+    the preflight must resolve the nested install and still arm the review retry with the
+    force-load (a flat-only lookup would skip the load on every live lane profile)."""
+    import hermes_cli.config as cfgmod
+    import hermes_cli.profiles as profmod
+    import hermes_cli.kanban_worker_preflight as preflight_mod
+
+    profile_dir = kanban_home / "profiles" / "reviewer"
+    nested_skill = profile_dir / "skills" / "devops" / "sdlc-review"
+    nested_skill.mkdir(parents=True, exist_ok=True)
+    (nested_skill / "SKILL.md").write_text(
+        "---\nname: sdlc-review\ndescription: Review a kanban handoff.\n---\nReview.\n")
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda _name: True)
+    monkeypatch.setattr(
+        cfgmod,
+        "load_config",
+        lambda *args, **kwargs: {"kanban": {"review_dispatch": True}},
+    )
+    # Real profile_has_skill against the nested install above — no stub.
+    monkeypatch.setattr(
+        "hermes_cli.profiles.resolve_profile_env", lambda name: str(profile_dir)
+    )
+    assert preflight_mod.profile_has_skill("reviewer", "sdlc-review") is True
+    captured: list[list[str]] = []
+
+    def spawn(task, workspace, board=None):
+        captured.append(list(task.skills or []))
+
+    with kbc.connect() as conn:
+        task_id = kb.create_task(conn, title="domain review", assignee="reviewer",
+                                 skills=["domain-specific-review"])
+        implementation = kb.claim_task(conn, task_id)
+        assert implementation is not None
+        assert kb.request_review(conn, task_id, summary="ready",
+                                 expected_run_id=implementation.current_run_id)
+        monkeypatch.setattr(kbd, "check_respawn_guard", lambda _conn, _task_id, **_kw: None)
+        result = kbd.dispatch_once(conn, spawn_fn=spawn)
+
+    assert task_id in [task[0] for task in result.spawned]
+    assert captured == [["domain-specific-review", "sdlc-review"]]
 
 
 def test_profile_has_skill_preflight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -884,9 +938,15 @@ def test_profile_has_skill_preflight(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr("hermes_cli.profiles.resolve_profile_env", lambda name: str(tmp_path / name))
     assert preflight.profile_has_skill("p", "sdlc-review") is False
-    skill_dir = tmp_path / "p" / "skills" / "sdlc-review"
-    skill_dir.mkdir(parents=True)
-    (skill_dir / "SKILL.md").write_text("---\nname: sdlc-review\n---\nreview\n")
+    # Production lane layout: skills/<category>/<name>/SKILL.md — nested only, no flat copy.
+    nested = tmp_path / "p" / "skills" / "devops" / "sdlc-review"
+    nested.mkdir(parents=True)
+    (nested / "SKILL.md").write_text("---\nname: sdlc-review\n---\nreview\n")
+    assert preflight.profile_has_skill("p", "sdlc-review") is True
+    # Flat layout still counts too.
+    (tmp_path / "p" / "skills" / "sdlc-review").mkdir()
+    (tmp_path / "p" / "skills" / "sdlc-review" / "SKILL.md").write_text(
+        "---\nname: sdlc-review\n---\nreview\n")
     assert preflight.profile_has_skill("p", "sdlc-review") is True
 
     def _unresolvable(name):
@@ -894,3 +954,9 @@ def test_profile_has_skill_preflight(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr("hermes_cli.profiles.resolve_profile_env", _unresolvable)
     assert preflight.profile_has_skill("p", "sdlc-review") is True  # open: worker preload decides
+
+    def _invalid(name):
+        raise ValueError(name)
+
+    monkeypatch.setattr("hermes_cli.profiles.resolve_profile_env", _invalid)
+    assert preflight.profile_has_skill("p", "sdlc-review") is True  # unresolvable name: open

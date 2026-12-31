@@ -162,7 +162,8 @@ def _review_retry_task(tmp_path, monkeypatch, skills_dir=False):
     monkeypatch.delenv('HERMES_DELEGATED_CHILD', raising=False)
     monkeypatch.setattr('hermes_cli.profiles.resolve_profile_env', lambda name: str(tmp_path) if name == 'default' else str(tmp_path / name))
     if skills_dir:
-        skill = tmp_path / 'skills' / 'sdlc-review'
+        # Production lane layout: skills/<category>/<name>/SKILL.md.
+        skill = tmp_path / 'skills' / 'devops' / 'sdlc-review'
         skill.mkdir(parents=True, exist_ok=True)
         (skill / 'SKILL.md').write_text('---\nname: sdlc-review\ndescription: Review a kanban handoff.\n---\nReview the work.\n')
     workspace = tmp_path / 'workspace'
