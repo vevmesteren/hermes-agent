@@ -106,6 +106,27 @@ class ProfileConfigUnavailable(RuntimeError):
     """The assignee's config backend could not serve it: an infrastructure spawn failure, never "no model"."""
 
 
+def profile_has_skill(profile: str, skill_name: str) -> bool:
+    """Preflight: does *profile*'s skills tree contain *skill_name* (folder with a SKILL.md)?
+    Used by the dispatcher's review lane before arming a review retry that force-loads
+    sdlc-review, so a profile without the skill never enters a spawn that needs it
+    (kanban_skills_unavailable death loop). Both live layouts count: flat
+    ``skills/<name>/SKILL.md`` and the category layout ``skills/<category>/<name>/SKILL.md``
+    (``locate_skill`` scans nested category trees too). Open (True) when the profile name
+    cannot be resolved: the worker-side preload is the authority and never refuses on
+    missing skills."""
+    from pathlib import Path
+    from hermes_cli.profiles import resolve_profile_env
+    try:
+        skills_root = Path(resolve_profile_env(profile)) / "skills"
+    except (FileNotFoundError, ValueError):
+        # missing or invalid profile name: the spawn refuses on its own
+        return True
+    if (skills_root / skill_name / "SKILL.md").is_file():
+        return True
+    return any(candidate.is_file() for candidate in skills_root.glob(f"*/{skill_name}/SKILL.md"))
+
+
 def refuse_unresolved_model(task, workspace: str, board: str | None) -> None:
     """Raise (the caller records ``spawn_failed``) when the owner would refuse the card for a missing
     model, with the reason in the task's worker log. Reads the assignee's effective config only (no

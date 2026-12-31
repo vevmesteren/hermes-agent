@@ -1959,8 +1959,26 @@ def _dispatch_lane_task(
         _kbw.set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
     _kbw._maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
     if lane == "review":
-        # Force-load sdlc-review; the kanban lifecycle is already in every
-        # worker's system prompt via KANBAN_GUIDANCE.
+        # AC-3 / candidate (c): a review retry is never ARMED when the assignee profile
+        # lacks sdlc-review. Spawning a reviewer that cannot load the skill was the
+        # original death loop (every retry re-armed another doomed spawn), so the card is
+        # auto-blocked for an operator instead of re-queued into the review lane.
+        from hermes_cli.kanban_worker_preflight import profile_has_skill
+        if not profile_has_skill(claimed.assignee, "sdlc-review"):
+            from hermes_cli.kanban_worker_log import open_task_worker_log
+            with open_task_worker_log(claimed, board) as log:
+                log.write((f"Kanban review preflight: profile {claimed.assignee} has no "
+                           f"sdlc-review skill; review retry not armed, blocking the card\n").encode())
+            if _record_task_failure(
+                conn, claimed.id,
+                f"reviewer profile {claimed.assignee} lacks sdlc-review skill; review retry not armed",
+                outcome="spawn_failed", failure_limit=failure_limit,
+                release_claim=True, end_run=True, force_trip=True,
+            ):
+                result.auto_blocked.append(claimed.id)
+            return False
+        # The kanban lifecycle is already in every worker's system prompt via
+        # KANBAN_GUIDANCE; the reviewer additionally force-loads sdlc-review.
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
     try:
         from hermes_cli import kanban_worker_log as _kwl
