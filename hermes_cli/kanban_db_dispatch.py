@@ -1960,8 +1960,17 @@ def _dispatch_lane_task(
     _kbw._maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
     if lane == "review":
         # Force-load sdlc-review; the kanban lifecycle is already in every
-        # worker's system prompt via KANBAN_GUIDANCE.
-        claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
+        # worker's system prompt via KANBAN_GUIDANCE — but only when the assignee
+        # profile actually has the skill: force-adding a missing skill killed the
+        # worker at spawn and every review retry re-armed into a death loop.
+        from hermes_cli.kanban_worker_preflight import profile_has_skill
+        if profile_has_skill(claimed.assignee, "sdlc-review"):
+            claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
+        else:
+            from hermes_cli.kanban_worker_log import open_task_worker_log
+            with open_task_worker_log(claimed, board) as log:
+                log.write((f"Kanban review preflight: profile {claimed.assignee} has no "
+                           f"sdlc-review skill; spawning reviewer without it\n").encode())
     try:
         from hermes_cli import kanban_worker_log as _kwl
         pre_log_size = _kwl.worker_log_size(claimed.id, board=board)

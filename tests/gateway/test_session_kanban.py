@@ -147,3 +147,76 @@ def test_claim_reclaimed_before_admission_marker_is_refused(tmp_path, monkeypatc
     assert calls == []
     with closing(connect(board='owned')) as conn:
         assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='owner_admitted'", (task_id,)).fetchone()[0] == 0
+
+
+def _review_retry_task(tmp_path, monkeypatch, skills_dir=False):
+    """Task claimed through the review lane (retry_status 'review') on an isolated home;
+    optionally with an sdlc-review skill installed for the assignee profile."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+    from contextlib import closing
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.delenv('HERMES_KANBAN_DB', raising=False)
+    monkeypatch.delenv('HERMES_DELEGATED_CHILD', raising=False)
+    monkeypatch.setattr('hermes_cli.profiles.resolve_profile_env', lambda name: str(tmp_path) if name == 'default' else str(tmp_path / name))
+    if skills_dir:
+        skill = tmp_path / 'skills' / 'sdlc-review'
+        skill.mkdir(parents=True, exist_ok=True)
+        (skill / 'SKILL.md').write_text('---\nname: sdlc-review\ndescription: Review a kanban handoff.\n---\nReview the work.\n')
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    kb.create_board('owned')
+    with closing(connect(board='owned')) as conn:
+        task_id = kb.create_task(conn, title='Reviewed', body='Goal', assignee='default',
+            workspace_kind='dir', workspace_path=str(workspace), skills=['owned-skill'])
+        kb.recompute_ready(conn)
+        impl = kb.claim_task(conn, task_id)
+        assert kb.request_review(conn, task_id, summary='ready', expected_run_id=impl.current_run_id)
+        claimed = kb.claim_review_task(conn, task_id)
+        assert claimed is not None and claimed.current_run_id is not None
+    return claimed
+
+
+@pytest.mark.parametrize('installed', [False, True])
+def test_review_retry_never_kills_spawn_on_missing_sdlc_review(tmp_path, monkeypatch, installed):
+    """Regression (death loop on t_f8a07c0b): a review retry force-preloads sdlc-review. When
+    the assignee profile lacks the skill the policy must skip it (warn, never refuse/raise);
+    when the profile has it, the force-load still happens."""
+    from gateway.session_contract import SessionActor
+    task = _review_retry_task(tmp_path, monkeypatch, skills_dir=installed)
+    connection = SimpleNamespace(authority=SimpleNamespace(profile_id=str(tmp_path)),
+                                 actor=SessionActor('owner', str(tmp_path), frozenset({'session:create'}), 'transport'),
+                                 native_owner=True)
+    params = dict(board='owned', task_id=task.id, run_id=task.current_run_id, claim_lock=task.claim_lock)
+    from gateway.session_kanban import build_kanban_policy
+    policy, _secrets = build_kanban_policy(connection, params, {'model': {'default': 'm', 'provider': 'custom'},
+                                                                 'platform_toolsets': {'cli': ['terminal']}, 'agent': {'coding_context': 'focus'}})
+    context = json.loads(policy.kanban_json)
+    expected = ['owned-skill', 'sdlc-review'] if installed else ['owned-skill']
+    assert context['skills'] == expected
+
+
+def test_worker_preload_missing_skill_warns_and_runs_the_turn(monkeypatch):
+    """The repro path: build_preloaded_skills_prompt resolves nothing (profile without the
+    force-loaded skill). The worker turn must run anyway — no ValueError kanban_skills_unavailable,
+    so the card neither dies at spawn nor re-arms into a kill loop."""
+    import gateway.session_kanban as sk
+    monkeypatch.setattr(sk, '_bound_claim_is_live', lambda context: True)
+    monkeypatch.setattr('agent.skill_commands.build_preloaded_skills_prompt',
+                        lambda skills, task_id=None: ('', [], ['sdlc-review']))
+    monkeypatch.setattr('agent.kanban_turn_recovery.recover_failed_kanban_turns',
+                        lambda recover, result_fn, **kw: result_fn())
+    prompts = []
+
+    def run_conversation(prompt, conversation_history=None, **_author):
+        prompts.append(prompt)
+        return {'ok': True}
+
+    agent = SimpleNamespace(session_id='sess', run_conversation=run_conversation)
+    context = {'skills': ['sdlc-review'], 'context': 'card context', 'task_id': 't_1',
+               'run_id': 1, 'claim_lock': 'lock', 'db': ':memory:', 'goal_mode': False}
+    result = sk._run_task_turns(agent, {'text': 'work kanban task t_1'}, [], context)
+    assert result == {'ok': True}
+    assert prompts and 'card context' in prompts[0] and 'work kanban task t_1' in prompts[0]

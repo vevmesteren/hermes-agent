@@ -1,6 +1,7 @@
 """Trusted dispatcher claims enter the ordinary owner's durable admission queue."""
 import asyncio
 import contextlib
+import logging
 from contextlib import closing
 from dataclasses import asdict, replace
 import threading
@@ -43,8 +44,18 @@ def build_kanban_policy(connection, params, config):
             context = kb.build_worker_context(conn, task.id)
             skills = list(task.skills or ())
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
-                # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
-                skills = list(dict.fromkeys([*skills, 'sdlc-review']))
+                # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review —
+                # but only when this profile actually has it. Force-adding a skill the profile lacks
+                # killed the worker at spawn (kanban_skills_unavailable) and each review retry
+                # re-armed into a deterministic death loop, so a missing skill is skipped with a
+                # warning instead (the worker preload itself never refuses on missing skills).
+                from agent.skill_commands import skill_loadable
+                if skill_loadable('sdlc-review'):
+                    skills = list(dict.fromkeys([*skills, 'sdlc-review']))
+                else:
+                    logging.getLogger(__name__).warning(
+                        'Review retry for task %s: profile %s has no sdlc-review skill; '
+                        'spawning the reviewer without it', task.id, task.assignee)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise AuthorityRefusal('invalid_kanban_claim') from exc
     cwd = task.workspace_path
@@ -509,10 +520,15 @@ def _run_card_turn(agent, context, prompt, history, **author):
 
 
 def _run_task_turns(agent, frame, history, context):
-    from agent.skill_commands import build_preloaded_skills_prompt
+    from agent.skill_commands import build_preloaded_skills_prompt, format_missing_skills
     skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
-    if missing and not loaded:
-        raise ValueError('kanban_skills_unavailable')
+    if missing:
+        # Never fatal: a force-preloaded skill missing from this profile used to raise
+        # kanban_skills_unavailable and kill the worker at spawn — and every review retry
+        # re-armed into the same crash. Warn and continue with whatever did load.
+        logging.getLogger(__name__).warning(
+            'Kanban worker for task %s skipped unavailable skills %s; continuing with: %s',
+            context.get('task_id'), format_missing_skills(missing), ', '.join(loaded) or 'none')
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
     result = _run_card_turn(agent, context, prompt, history, turn_author=KANBAN_TURN_AUTHOR)
 

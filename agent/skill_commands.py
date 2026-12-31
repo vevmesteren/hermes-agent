@@ -1103,6 +1103,13 @@ def build_preloaded_skills_prompt(
     return "\n\n".join(prompt_parts), loaded_names, missing
 
 
+def skill_loadable(skill_identifier: str, task_id: str | None = None) -> bool:
+    """True when *skill_identifier* resolves to an installed, readable skill. Preflight for
+    force-preloads (kanban review retries): adding a skill the profile lacks must be a
+    skip-with-warning decision by the caller, never a spawn-killing surprise."""
+    return _load_skill_payload(skill_identifier, task_id=task_id) is not None
+
+
 def resolve_auto_load_skills(user_config: dict | None = None) -> list[str]:
     """``skills.auto_load`` from *user_config* (else the active profile config), deduplicated;
     empty when unset, malformed, or the config is unreadable."""

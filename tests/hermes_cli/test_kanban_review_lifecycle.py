@@ -836,3 +836,61 @@ def test_synthesized_run_for_unassigned_card_keeps_null_profile(kanban_home: Pat
             "SELECT profile, outcome FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (tid,),
         ).fetchone()
         assert (run["outcome"], run["profile"]) == ("blocked", None)
+
+
+def test_review_dispatch_skips_reviewer_skill_missing_from_profile(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dispatcher preflight: a review-lane spawn on a profile without sdlc-review must not
+    force-load it — the reviewer spawns without the skill and a warning lands in the task's
+    worker log, instead of arming a review retry that dies at spawn every time."""
+    import hermes_cli.config as cfgmod
+    import hermes_cli.profiles as profmod
+    from hermes_cli.kanban_worker_log import worker_log_size
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda _name: True)
+    monkeypatch.setattr(
+        cfgmod,
+        "load_config",
+        lambda *args, **kwargs: {"kanban": {"review_dispatch": True}},
+    )
+    monkeypatch.setattr(
+        "hermes_cli.kanban_worker_preflight.profile_has_skill", lambda _profile, _skill: False
+    )
+    captured: list[list[str]] = []
+
+    def spawn(task, workspace, board=None):
+        captured.append(list(task.skills or []))
+
+    with kbc.connect() as conn:
+        task_id = kb.create_task(conn, title="domain review", assignee="reviewer",
+                                 skills=["domain-specific-review"])
+        implementation = kb.claim_task(conn, task_id)
+        assert implementation is not None
+        assert kb.request_review(conn, task_id, summary="ready",
+                                 expected_run_id=implementation.current_run_id)
+        monkeypatch.setattr(kbd, "check_respawn_guard", lambda _conn, _task_id, **_kw: None)
+        result = kbd.dispatch_once(conn, spawn_fn=spawn)
+
+    assert task_id in [task[0] for task in result.spawned]
+    assert captured == [["domain-specific-review"]]  # no sdlc-review: profile lacks it
+    log_path = kb.worker_log_path(task_id)
+    log_text = log_path.read_text() if log_path.exists() else ""
+    assert "has no sdlc-review skill" in log_text and "spawning reviewer without it" in log_text
+
+
+def test_profile_has_skill_preflight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from hermes_cli import kanban_worker_preflight as preflight
+
+    monkeypatch.setattr("hermes_cli.profiles.resolve_profile_env", lambda name: str(tmp_path / name))
+    assert preflight.profile_has_skill("p", "sdlc-review") is False
+    skill_dir = tmp_path / "p" / "skills" / "sdlc-review"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: sdlc-review\n---\nreview\n")
+    assert preflight.profile_has_skill("p", "sdlc-review") is True
+
+    def _unresolvable(name):
+        raise FileNotFoundError(name)
+
+    monkeypatch.setattr("hermes_cli.profiles.resolve_profile_env", _unresolvable)
+    assert preflight.profile_has_skill("p", "sdlc-review") is True  # open: worker preload decides
